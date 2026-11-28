@@ -7,6 +7,7 @@
 #include "SwcGraph.hpp"
 #include "MeshConfig.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -607,6 +608,58 @@ int main(int argc, char** argv)
 			Require(generated_chain.quality.bad_elements==0,"generated successive bifurcations contain invalid elements");
 			Require(generated_chain.surface_intersections.intersections==0,"generated successive bifurcations self-intersect");
 		}
+	}
+	{
+		// Inlet, split, two channels, merge, outlet: both channels are outgoing
+		// arms of their junctions, so each is opened into a welded seam and the
+		// outlet becomes a second root.
+		const auto loop_path=std::filesystem::temp_directory_path()/"tubularflowiga-loop-skeleton.obj";
+		{
+			std::ofstream output(loop_path);
+			int vertices=0;
+			auto vertex=[&](double x,double y) { output<<"v "<<x<<' '<<y<<" 0 0.5 0 0\n"; return ++vertices; };
+			auto line=[&](int a,int b) { output<<"l "<<a<<' '<<b<<'\n'; };
+			int previous=vertex(-10,0);
+			for(int x=-9;x<=0;++x) { const int next=vertex(x,0); line(previous,next); previous=next; }
+			const int split=previous;
+			int merge=-1;
+			for(double sign : {1.0,-1.0}) {
+				previous=split;
+				for(const auto& p : std::vector<std::pair<double,double>>{
+						{1,1},{2,2},{3,2.6},{4,2.9},{5,3},{6,2.9},{7,2.6},{8,2},{9,1}}) {
+					const int next=vertex(p.first,sign*p.second); line(previous,next); previous=next;
+				}
+				if(merge<0) merge=vertex(10,0);
+				line(previous,merge);
+			}
+			previous=merge;
+			for(int x=11;x<=20;++x) { const int next=vertex(x,0); line(previous,next); previous=next; }
+		}
+		const auto loop=SwcGraph::Read(loop_path);
+		Require(loop.roots().size()==2,"opened loop does not root both ports");
+		Require(loop.nodes[loop.root()].position.x==-10.0,"opened loop does not keep the inlet as first root");
+		const auto seams=loop.SeamPartners();
+		Require(std::count_if(seams.begin(),seams.end(),[](int p) { return p>=0; })==4,
+			"opened loop does not have two seams");
+		const auto loop_normalized=std::filesystem::temp_directory_path()/"tubularflowiga-loop-normalized.swc";
+		loop.WriteNormalized(loop_normalized);
+		Require(SwcGraph::Read(loop_normalized).roots().size()==2,"opened loop SWC round trip failed");
+		std::filesystem::remove(loop_normalized);
+		std::filesystem::remove(loop_path);
+		SwcGraph disconnected=loop;
+		for(std::size_t i=0;i<seams.size();++i) if(seams[i]>=0) disconnected.nodes[i].position.z+=static_cast<double>(i);
+		RequireFailure([&] { disconnected.Validate(); },"not joined by loop seams");
+
+		auto settings=y_parameters;settings.cross_section_size=0.5;
+		const auto loop_mesh=GenerateControlMesh(SmoothSkeleton(loop,settings),settings,"/nonexistent/templates",
+			settings.minimum_scaled_jacobian);
+		Require(loop_mesh.quality.bad_elements==0,"opened loop mesh contains invalid elements");
+		Require(loop_mesh.surface_intersections.intersections==0,"opened loop mesh self-intersects");
+		Require(*std::max_element(loop_mesh.labels.begin(),loop_mesh.labels.end())==2,
+			"opened loop seams were labelled as ports");
+		std::vector<char> used(loop_mesh.points.size(),0);
+		for(const auto& element:loop_mesh.elements) for(int point:element) used.at(point)=1;
+		Require(std::find(used.begin(),used.end(),0)==used.end(),"opened loop weld left unused points");
 	}
 	Require(GenerateCircularTemplates(0.25).circle_faces.size()>GenerateCircularTemplates(0.5).circle_faces.size(),
 		"smaller requested size did not refine the disk");

@@ -56,10 +56,17 @@ public:
 	void RebuildChildren();
 	void Validate() const;
 
+	// The first root; an opened loop network is a forest whose trees are
+	// joined only through seams (see SeamPartners).
 	int root() const;
+	std::vector<int> roots() const;
+	bool is_root(int node) const { return nodes.at(node).parent < 0; }
 	bool is_branch(int node) const { return nodes.at(node).children.size() == 2; }
 	bool is_terminal(int node) const { return nodes.at(node).children.empty(); }
 	std::vector<std::vector<int>> Sections() const;
+	// Partner of each non-root terminal that shares its position with another
+	// one (an opened centerline loop), or -1.
+	std::vector<int> SeamPartners() const;
 
 	std::vector<SwcNode> nodes;
 };

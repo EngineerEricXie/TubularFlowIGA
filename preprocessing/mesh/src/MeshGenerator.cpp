@@ -346,6 +346,62 @@ void TransportFrame(
 	tangent=new_tangent;
 }
 
+// Twist about axis, within a quarter turn, that takes reference onto target
+// up to the template's quarter-turn symmetry.
+double SeamTwist(const Vec3& reference, const Vec3& target, const Vec3& axis)
+{
+	const double half_pi=std::acos(-1.0)/2.0;
+	const double angle=std::atan2(Dot(Cross(reference,target),axis),Dot(reference,target));
+	return angle-half_pi*std::round(angle/half_pi);
+}
+
+struct Seam
+{
+	int first_offset=-1;
+	int second_offset=-1;
+	double radius=0.0;
+};
+
+// Both halves of an opened loop end in the same cross-section, mirrored through
+// a symmetry of the template. Merge each point of the second layer into its
+// coincident partner and drop the duplicates.
+void WeldSeams(ControlMesh& mesh, const std::vector<Seam>& seams, std::size_t layer_size)
+{
+	std::vector<int> target(mesh.points.size());
+	std::iota(target.begin(),target.end(),0);
+	for(const auto& seam:seams) {
+		std::vector<char> used(layer_size,0);
+		for(std::size_t i=0;i<layer_size;++i) {
+			const Vec3& point=mesh.points[seam.second_offset+i];
+			std::size_t best=layer_size;
+			double best_distance=1.0e-6*seam.radius;
+			for(std::size_t j=0;j<layer_size;++j) {
+				const double distance=Norm(mesh.points[seam.first_offset+j]-point);
+				if(!used[j]&&distance<=best_distance) { best=j; best_distance=distance; }
+			}
+			if(best==layer_size)
+				throw std::runtime_error("loop seam cross-sections do not coincide at point "
+					+std::to_string(seam.second_offset+i)+"; the cross-section template must be symmetric");
+			used[best]=1;
+			target[seam.second_offset+i]=seam.first_offset+static_cast<int>(best);
+		}
+	}
+	std::vector<int> index(mesh.points.size(),-1);
+	ControlMesh welded;
+	for(std::size_t i=0;i<mesh.points.size();++i) {
+		if(target[i]!=static_cast<int>(i)) continue;
+		index[i]=static_cast<int>(welded.points.size());
+		welded.points.push_back(mesh.points[i]);
+		welded.labels.push_back(mesh.labels[i]);
+		welded.velocity.push_back(mesh.velocity[i]);
+	}
+	for(auto element:mesh.elements) {
+		for(int& point:element) point=index[target[point]];
+		welded.elements.push_back(element);
+	}
+	mesh=std::move(welded);
+}
+
 } // namespace
 
 CrossSectionTemplates ReadCrossSectionTemplates(const std::filesystem::path& directory)
@@ -429,8 +485,29 @@ ControlMesh GenerateControlMesh(
 		CompensateTemplateRadius(t);
 	const int root = skeleton.root();
 	const auto sections = skeleton.Sections();
-	const auto layer_tangents = SectionLayerTangents(skeleton);
+	auto layer_tangents = SectionLayerTangents(skeleton);
 	const std::size_t node_count = skeleton.nodes.size();
+	const Vec3 root_position = skeleton.nodes[root].position;
+
+	// Both ends of an opened loop share one cross-section: a common center,
+	// radius and axis, traversed in opposite directions.
+	const auto seam_partner = skeleton.SeamPartners();
+	std::vector<Vec3> seam_center(node_count);
+	std::vector<double> seam_radius(node_count, 0.0);
+	std::vector<int> seam_offset(node_count, -1);
+	for (std::size_t i=0; i<node_count; ++i) {
+		const int partner = seam_partner[i];
+		if (partner < static_cast<int>(i)) continue;
+		if (!t.generated)
+			throw std::runtime_error("centerline loops require a generated cross-section template (mesh.cross_section.target_size)");
+		const auto& a = skeleton.nodes[i];
+		const auto& b = skeleton.nodes[partner];
+		const Vec3 axis = Normalized(layer_tangents[i]-layer_tangents[partner], "loop seam axis");
+		layer_tangents[i] = axis;
+		layer_tangents[partner] = -axis;
+		seam_center[i] = seam_center[partner] = (a.position+b.position)/2.0-root_position;
+		seam_radius[i] = seam_radius[partner] = (a.diameter+b.diameter)/4.0;
+	}
 
 	std::vector<Vec3> segment(node_count);
 	std::vector<int> layer_count(node_count, 0);
@@ -462,7 +539,6 @@ ControlMesh GenerateControlMesh(
 	std::vector<std::array<std::vector<Vec3>,3>> branch_points(node_count);
 	std::vector<Bifurcation> bifurcations;
 	int tip_label = 1;
-	const Vec3 root_position = skeleton.nodes[root].position;
 
 	for (int branch : branch_nodes) {
 		const int parent = skeleton.nodes[branch].parent;
@@ -566,7 +642,9 @@ ControlMesh GenerateControlMesh(
 		auto add_terminal=[&](int node,std::vector<Vec3> points,const Vec3& direction,
 			const Vec3& reference,const Vec3& tangent,int arm) {
 			int label=-1;
-			if ((node==root || skeleton.is_terminal(node))) label=tip_label++;
+			if (seam_partner[node]>=0)
+				throw std::runtime_error("loop seam at node "+std::to_string(node+1)+" is adjacent to a junction");
+			if ((skeleton.is_root(node) || skeleton.is_terminal(node))) label=tip_label++;
 			std::vector<Vec3> velocities(points.size());
 			for(std::size_t q=0;q<points.size();++q) velocities[q]=VelocityAt(direction,t.circle[q]);
 			const int offset=static_cast<int>(mesh.points.size());
@@ -622,7 +700,7 @@ ControlMesh GenerateControlMesh(
 		for(const auto& section:sections) {
 			const auto trim=TrimSection(skeleton,section);
 			const int start=trim.front(), end=trim.back();
-			if(start==root) {
+			if(skeleton.is_root(start)) {
 				Vec3 direction_end=layers[end].tangent;
 				Vec3 reference=layers[end].reference;
 				Vec3 w=Normalized(Cross(direction_end,reference),"root-bifurcation frame");
@@ -649,21 +727,38 @@ ControlMesh GenerateControlMesh(
 				Vec3 w=Normalized(Cross(layers[start].tangent,reference),"bifurcation-terminal frame");
 				reference=Normalized(reference,"bifurcation-terminal reference");
 				Vec3 tangent=Normalized(layers[start].tangent,"bifurcation-terminal tangent");
+				// The second half of a loop seam twists gradually so that its end
+				// layer lands on the first half's end layer.
+				const int partner=seam_partner[end];
+				double twist=0.0;
+				if(partner>=0&&seam_offset[partner]>=0) {
+					Vec3 probe_tangent=tangent, probe_reference=reference, probe_w=w;
+					for(std::size_t q=1;q<trim.size();++q)
+						TransportFrame(probe_tangent,probe_reference,probe_w,layer_tangents[trim[q]],"loop seam probe frame");
+					twist=SeamTwist(probe_reference,layers[partner].reference,probe_tangent);
+					std::cout << "loop_seam_node=" << end+1 << " partner=" << partner+1
+						<< " twist_degrees=" << twist*180.0/std::acos(-1.0) << "\n";
+				}
 				for(std::size_t q=1;q<trim.size();++q) {
 					const int node=trim[q];
 					const Vec3 direction=layer_tangents[node];
 					TransportFrame(tangent,reference,w,direction,"bifurcation-terminal frame");
-					auto points=MakeCircle(t,skeleton.nodes[node].diameter/2.0,reference,w,skeleton.nodes[node].position-root_position);
+					const Vec3 twisted=RotateIfNeeded(reference,tangent,twist*q/(trim.size()-1));
+					const Vec3 twisted_w=Normalized(Cross(tangent,twisted),"loop seam frame");
+					const bool seam=q+1==trim.size()&&partner>=0;
+					auto points=seam?MakeCircle(t,seam_radius[node],twisted,twisted_w,seam_center[node])
+						:MakeCircle(t,skeleton.nodes[node].diameter/2.0,twisted,twisted_w,skeleton.nodes[node].position-root_position);
 					std::vector<Vec3> velocities(points.size());
 					for(std::size_t k=0;k<points.size();++k) velocities[k]=VelocityAt(direction,t.circle[k]);
 					const int offset=static_cast<int>(mesh.points.size());
 					mesh.points.insert(mesh.points.end(),points.begin(),points.end());
-					mesh.labels.insert(mesh.labels.end(),points.size(),q+1==trim.size()?tip_label++:-1);
+					mesh.labels.insert(mesh.labels.end(),points.size(),q+1==trim.size()&&!seam?tip_label++:-1);
 					mesh.velocity.insert(mesh.velocity.end(),velocities.begin(),velocities.end());
 					for(int k:t.boundary_circle) mesh.labels[offset+k]=0;
 					layers[node].points=std::move(points);
 					layers[node].primary=OffsetFaces(t.circle_faces,offset);
 					layers[node].alternate=layers[node].primary;
+					if(seam) { layers[node].reference=twisted; seam_offset[node]=offset; }
 				}
 			} else {
 				const Vec3 ref_start=layers[start].reference, ref_end=layers[end].reference;
@@ -789,6 +884,16 @@ ControlMesh GenerateControlMesh(
 			if(improved==0) break;
 		}
 	}
+
+	std::vector<Seam> seams;
+	for(std::size_t i=0;i<node_count;++i) {
+		const int partner=seam_partner[i];
+		if(partner<static_cast<int>(i)) continue;
+		if(seam_offset[i]<0||seam_offset[partner]<0)
+			throw std::runtime_error("loop seam at node "+std::to_string(i+1)+" was not generated");
+		seams.push_back({seam_offset[i],seam_offset[partner],seam_radius[i]});
+	}
+	if(!seams.empty()) WeldSeams(mesh,seams,t.circle.size());
 
 	if(mesh.points.size()!=mesh.labels.size()||mesh.points.size()!=mesh.velocity.size())
 		throw std::runtime_error("control mesh point data arrays are inconsistent");

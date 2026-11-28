@@ -59,6 +59,8 @@ double NodeDistance(const SwcGraph& graph, int first, int second)
 	while(first!=second) {
 		const int first_parent=graph.nodes[first].parent;
 		const int second_parent=graph.nodes[second].parent;
+		// Nodes of different trees in an opened loop network meet only through seams.
+		if(first_parent<0||second_parent<0) return std::numeric_limits<double>::infinity();
 		distance+=Norm(graph.nodes[first].position-graph.nodes[first_parent].position);
 		distance+=Norm(graph.nodes[second].position-graph.nodes[second_parent].position);
 		first=first_parent;second=second_parent;
@@ -105,7 +107,8 @@ double SegmentDistance(
 double PathDistanceBetweenSegmentPoints(
 	const SwcGraph& graph,
 	const CenterlineSegment& first,double first_fraction,
-	const CenterlineSegment& second,double second_fraction)
+	const CenterlineSegment& second,double second_fraction,
+	const std::vector<int>& seam_partner)
 {
 	const std::array<int,2> first_nodes{{first.parent,first.child}};
 	const std::array<int,2> second_nodes{{second.parent,second.child}};
@@ -113,9 +116,17 @@ double PathDistanceBetweenSegmentPoints(
 		(1.0-first_fraction)*first.length}};
 	const std::array<double,2> second_offsets{{second_fraction*second.length,
 		(1.0-second_fraction)*second.length}};
+	auto distance=[&](int a,int b) {
+		double result=NodeDistance(graph,a,b);
+		for(std::size_t s=0;s<seam_partner.size();++s)
+			if(seam_partner[s]>=0)
+				result=std::min(result,NodeDistance(graph,a,static_cast<int>(s))
+					+NodeDistance(graph,seam_partner[s],b));
+		return result;
+	};
 	double result=std::numeric_limits<double>::infinity();
 	for(int i=0;i<2;++i) for(int j=0;j<2;++j)
-		result=std::min(result,first_offsets[i]+NodeDistance(graph,first_nodes[i],second_nodes[j])
+		result=std::min(result,first_offsets[i]+distance(first_nodes[i],second_nodes[j])
 			+second_offsets[j]);
 	return result;
 }
@@ -267,6 +278,7 @@ GeometryDiagnostics AnalyzeSkeletonGeometry(
 	}
 
 	if(parameters.check_self_intersection) {
+		const auto seam_partner=graph.SeamPartners();
 		std::vector<int> order(centerline.size());
 		std::iota(order.begin(),order.end(),0);
 		std::sort(order.begin(),order.end(),[&](int a,int b) {
@@ -287,7 +299,7 @@ GeometryDiagnostics AnalyzeSkeletonGeometry(
 				const double second_radius=second.ra+(second.rb-second.ra)*tf;
 				const double required=parameters.collision_safety_factor*(first_radius+second_radius);
 				if(distance>=required) continue;
-				const double path_distance=PathDistanceBetweenSegmentPoints(graph,first,sf,second,tf);
+				const double path_distance=PathDistanceBetweenSegmentPoints(graph,first,sf,second,tf,seam_partner);
 				if(path_distance<=1.05*required) continue;
 				result.collisions.push_back({first.parent,first.child,second.parent,second.child,
 					distance,required});

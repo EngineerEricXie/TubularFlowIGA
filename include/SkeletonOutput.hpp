@@ -26,12 +26,15 @@ struct SkeletonOutputTopology {
 	std::vector<int> parent;
 	std::vector<std::vector<int>> children;
 	std::vector<int> incoming_branch;
+	std::vector<int> roots;
 	int root = -1;
 	int branches = 0;
 };
 
+// allow_forest accepts several roots (an opened centerline loop); the caller
+// is responsible for how the trees connect.
 inline SkeletonOutputTopology AnalyzeSkeletonOutput(
-	const std::vector<SkeletonOutputNode>& nodes)
+	const std::vector<SkeletonOutputNode>& nodes, bool allow_forest = false)
 {
 	if (nodes.size() < 2) throw std::runtime_error("skeleton output requires at least two nodes");
 	SkeletonOutputTopology topology;
@@ -51,8 +54,10 @@ inline SkeletonOutputTopology AnalyzeSkeletonOutput(
 	}
 	for (std::size_t i = 0; i < nodes.size(); ++i) {
 		if (nodes[i].parent_id < 0) {
-			if (topology.root >= 0) throw std::runtime_error("skeleton output contains multiple roots");
-			topology.root = static_cast<int>(i);
+			if (topology.root >= 0 && !allow_forest)
+				throw std::runtime_error("skeleton output contains multiple roots");
+			if (topology.root < 0) topology.root = static_cast<int>(i);
+			topology.roots.push_back(static_cast<int>(i));
 			continue;
 		}
 		const auto found = index.find(nodes[i].parent_id);
@@ -73,7 +78,7 @@ inline SkeletonOutputTopology AnalyzeSkeletonOutput(
 		state[static_cast<std::size_t>(current)] = 1;
 		++visited;
 		for (const int child : topology.children[static_cast<std::size_t>(current)]) {
-			if (current == topology.root
+			if (topology.parent[static_cast<std::size_t>(current)] < 0
 				|| topology.children[static_cast<std::size_t>(current)].size() != 1)
 				topology.incoming_branch[static_cast<std::size_t>(child)] = next_branch++;
 			else topology.incoming_branch[static_cast<std::size_t>(child)] =
@@ -82,16 +87,16 @@ inline SkeletonOutputTopology AnalyzeSkeletonOutput(
 		}
 		state[static_cast<std::size_t>(current)] = 2;
 	};
-	visit(visit, topology.root);
+	for (const int root : topology.roots) visit(visit, root);
 	if (visited != nodes.size()) throw std::runtime_error("skeleton output contains disconnected nodes");
 	topology.branches = next_branch;
 	return topology;
 }
 
 inline void WriteNormalizedSkeletonSwc(const std::filesystem::path& path,
-	const std::vector<SkeletonOutputNode>& nodes)
+	const std::vector<SkeletonOutputNode>& nodes, bool allow_forest = false)
 {
-	AnalyzeSkeletonOutput(nodes);
+	AnalyzeSkeletonOutput(nodes, allow_forest);
 	std::ofstream output(path);
 	if (!output) throw std::runtime_error("cannot create normalized SWC: "+path.string());
 	output << "# TubularFlowIGA normalized skeleton\n"
@@ -104,9 +109,10 @@ inline void WriteNormalizedSkeletonSwc(const std::filesystem::path& path,
 }
 
 inline void WriteSkeletonVtp(const std::filesystem::path& path,
-	const std::vector<SkeletonOutputNode>& nodes)
+	const std::vector<SkeletonOutputNode>& nodes, bool allow_forest = false)
 {
-	const auto topology = AnalyzeSkeletonOutput(nodes);
+	const auto topology = AnalyzeSkeletonOutput(nodes, allow_forest);
+	const std::size_t lines = nodes.size()-topology.roots.size();
 	std::ofstream output(path);
 	if (!output) throw std::runtime_error("cannot create skeleton VTP: "+path.string());
 	output << std::setprecision(17)
@@ -114,7 +120,7 @@ inline void WriteSkeletonVtp(const std::filesystem::path& path,
 		<< "<VTKFile type=\"PolyData\" version=\"0.1\" byte_order=\"LittleEndian\">\n"
 		<< "  <PolyData>\n"
 		<< "    <Piece NumberOfPoints=\"" << nodes.size()
-		<< "\" NumberOfVerts=\"0\" NumberOfLines=\"" << nodes.size()-1
+		<< "\" NumberOfVerts=\"0\" NumberOfLines=\"" << lines
 		<< "\" NumberOfStrips=\"0\" NumberOfPolys=\"0\">\n"
 		<< "      <PointData Scalars=\"radius\">\n";
 	auto integer_array = [&](const char* name, const auto& value) {
@@ -137,7 +143,7 @@ inline void WriteSkeletonVtp(const std::filesystem::path& path,
 		return static_cast<int>(topology.children[i].size())+(topology.parent[i] >= 0 ? 1 : 0);
 	});
 	integer_array("role", [&](std::size_t i) {
-		if (static_cast<int>(i) == topology.root) return 1;
+		if (topology.parent[i] < 0) return 1;
 		if (topology.children[i].size() > 1) return 2;
 		if (topology.children[i].empty()) return 3;
 		return 0;
@@ -166,7 +172,7 @@ inline void WriteSkeletonVtp(const std::filesystem::path& path,
 		if (topology.parent[i] >= 0) output << topology.parent[i] << ' ' << i << ' ';
 	output << "\n        </DataArray>\n"
 		<< "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n          ";
-	for (std::size_t i = 1; i < nodes.size(); ++i) output << 2*i << ' ';
+	for (std::size_t i = 1; i <= lines; ++i) output << 2*i << ' ';
 	output << "\n        </DataArray>\n"
 		<< "      </Lines>\n"
 		<< "    </Piece>\n"
