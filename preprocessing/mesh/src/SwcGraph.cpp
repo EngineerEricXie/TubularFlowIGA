@@ -4,14 +4,193 @@
 #include "SkeletonOutput.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 
 namespace tubular {
+namespace {
+
+// Opens the cycles of an OBJ centerline into trees the mesher can build.
+// Every junction takes as its parent the arm opposite its two closest arms
+// (its trunk), the orientation the bifurcation template is built for. A chain
+// that both of its junctions treat as an outgoing arm is split at its middle
+// vertex into two terminals with identical position and radius, which
+// GenerateControlMesh welds back together (SeamPartners). A port that its
+// junction treats as the trunk becomes an additional root; the inferred inlet
+// is always a root and is stored first.
+SwcGraph OpenObjCycles(const iga::RadiusAnnotatedObjTree& input)
+{
+	const int count=static_cast<int>(input.nodes.size());
+	auto position=[&](int node) {
+		const auto& p=input.nodes[node].position;
+		return Vec3{p[0],p[1],p[2]};
+	};
+	std::vector<std::vector<int>> adjacency(count);
+	for(const auto& edge:input.edges) {
+		adjacency[edge.first].push_back(edge.second);
+		adjacency[edge.second].push_back(edge.first);
+	}
+	auto is_key=[&](int node) { return adjacency[node].size()!=2; };
+	if(std::none_of(adjacency.begin(),adjacency.end(),[](const auto& row) { return row.size()!=2; }))
+		throw std::runtime_error("radius-annotated OBJ skeleton is a closed ring without ports");
+
+	struct Chain { std::vector<int> nodes; double length=0.0; };
+	std::vector<Chain> chains;
+	std::vector<std::vector<int>> walked(count);
+	for(int start=0;start<count;++start) {
+		if(!is_key(start)) continue;
+		for(int next:adjacency[start]) {
+			if(std::find(walked[start].begin(),walked[start].end(),next)!=walked[start].end()) continue;
+			Chain chain;
+			chain.nodes={start,next};
+			while(!is_key(chain.nodes.back())) {
+				const auto& row=adjacency[chain.nodes.back()];
+				chain.nodes.push_back(row[0]==chain.nodes[chain.nodes.size()-2]?row[1]:row[0]);
+			}
+			walked[start].push_back(next);
+			walked[chain.nodes.back()].push_back(chain.nodes[chain.nodes.size()-2]);
+			for(std::size_t i=1;i<chain.nodes.size();++i)
+				chain.length+=Norm(position(chain.nodes[i])-position(chain.nodes[i-1]));
+			chains.push_back(std::move(chain));
+		}
+	}
+
+	// Arms of each key node as (chain, starts at this node).
+	std::vector<std::vector<std::pair<int,bool>>> arms(count);
+	for(std::size_t c=0;c<chains.size();++c) {
+		arms[chains[c].nodes.front()].push_back({static_cast<int>(c),true});
+		arms[chains[c].nodes.back()].push_back({static_cast<int>(c),false});
+	}
+	auto arm_direction=[&](const Chain& chain,bool at_start,double distance) {
+		std::vector<int> path=chain.nodes;
+		if(!at_start) std::reverse(path.begin(),path.end());
+		double traversed=0.0;
+		for(std::size_t i=1;i<path.size();++i) {
+			const Vec3 a=position(path[i-1]), b=position(path[i]);
+			const double segment=Norm(b-a);
+			if(traversed+segment>=distance)
+				return a+(b-a)*((distance-traversed)/segment)-position(path.front());
+			traversed+=segment;
+		}
+		return position(path.back())-position(path.front());
+	};
+	std::vector<int> trunk(count,-1);
+	for(int node=0;node<count;++node) {
+		if(arms[node].size()<3) continue;
+		if(arms[node].size()>3)
+			throw std::runtime_error("centerline loop junction "+std::to_string(node+1)+" has more than three arms");
+		std::array<Vec3,3> directions;
+		for(int k=0;k<3;++k) {
+			const auto& chain=chains[arms[node][k].first];
+			directions[k]=Normalized(arm_direction(chain,arms[node][k].second,
+				std::min(0.5*chain.length,2.0*input.nodes[node].radius)),"centerline loop arm direction");
+		}
+		double closest=-2.0;
+		for(int k=0;k<3;++k) {
+			const double cosine=Dot(directions[(k+1)%3],directions[(k+2)%3]);
+			if(cosine>closest) { closest=cosine; trunk[node]=k; }
+		}
+	}
+	{
+		const auto inlet_arm=arms[input.root].front();
+		const auto& chain=chains[inlet_arm.first];
+		const int junction=inlet_arm.second?chain.nodes.back():chain.nodes.front();
+		if(arms[junction].size()==3)
+			for(int k=0;k<3;++k)
+				if(arms[junction][k]==std::make_pair(inlet_arm.first,!inlet_arm.second)) trunk[junction]=k;
+	}
+	// 1: the chain is its end junction's trunk, 0: an outgoing arm, -1: a port.
+	auto role=[&](int c,bool at_start) {
+		const int node=at_start?chains[c].nodes.front():chains[c].nodes.back();
+		if(arms[node].size()==1) return -1;
+		for(int k=0;k<3;++k)
+			if(arms[node][k]==std::make_pair(c,at_start)) return k==trunk[node]?1:0;
+		throw std::runtime_error("internal centerline loop arm lookup failed");
+	};
+
+	std::vector<int> parent(count,-1);
+	std::vector<std::array<double,4>> extra;
+	auto link=[&](const std::vector<int>& path) {
+		for(std::size_t i=1;i<path.size();++i) parent[path[i]]=path[i-1];
+	};
+	for(std::size_t c=0;c<chains.size();++c) {
+		const auto& nodes=chains[c].nodes;
+		const std::string name=std::to_string(nodes.front()+1)+"->"+std::to_string(nodes.back()+1);
+		const int first=role(static_cast<int>(c),true), last=role(static_cast<int>(c),false);
+		if(first==1&&last==1)
+			throw std::runtime_error("cannot orient centerline loop: chain "+name+" is the trunk of both junctions");
+		if(first==0&&last==0) {
+			if(nodes.size()<5)
+				throw std::runtime_error("cannot open centerline loop at chain "+name
+					+": it needs at least three interior vertices");
+			const std::size_t middle=nodes.size()/2;
+			const int copy=count+static_cast<int>(extra.size());
+			const auto& source=input.nodes[nodes[middle]];
+			extra.push_back({{source.position[0],source.position[1],source.position[2],source.radius}});
+			parent.push_back(-1);
+			link(std::vector<int>(nodes.begin(),nodes.begin()+middle+1));
+			std::vector<int> back(nodes.rbegin(),nodes.rend()-middle);
+			back.back()=copy;
+			link(back);
+		} else if(first==1||last==0) {
+			link(std::vector<int>(nodes.rbegin(),nodes.rend()));
+		} else {
+			link(nodes);
+		}
+	}
+
+	const int total=count+static_cast<int>(extra.size());
+	std::vector<std::vector<int>> children(total);
+	for(int node=0;node<total;++node) if(parent[node]>=0) children[parent[node]].push_back(node);
+	std::vector<int> order{input.root};
+	for(int node=0;node<total;++node) if(node!=input.root) order.push_back(node);
+	std::vector<char> reached(total,0);
+	int roots=0;
+	for(int node:order) {
+		if(parent[node]>=0) continue;
+		++roots;
+		std::vector<int> pending{node};
+		while(!pending.empty()) {
+			const int current=pending.back();
+			pending.pop_back();
+			reached[current]=1;
+			for(int child:children[current]) pending.push_back(child);
+		}
+	}
+	if(std::find(reached.begin(),reached.end(),0)!=reached.end())
+		throw std::runtime_error("cannot orient centerline loop: junction trunks form a closed directed cycle");
+
+	std::vector<int> index(total);
+	for(int i=0;i<total;++i) index[order[i]]=i;
+	SwcGraph graph;
+	graph.nodes.resize(total);
+	for(int old=0;old<total;++old) {
+		auto& target=graph.nodes[index[old]];
+		target.id=old+1;
+		if(old<count) {
+			target.position=position(old);
+			target.diameter=2.0*input.nodes[old].radius;
+		} else {
+			const auto& source=extra[old-count];
+			target.position={source[0],source[1],source[2]};
+			target.diameter=2.0*source[3];
+		}
+		target.parent=parent[old]<0?-1:index[parent[old]];
+	}
+	std::cout<<"opened_centerline_loops="<<extra.size()<<" roots="<<roots<<'\n';
+	return graph;
+}
+
+} // namespace
 
 MeshParameters MeshParameters::Read(const std::filesystem::path& path)
 {
@@ -77,7 +256,13 @@ void MeshParameters::Validate() const
 SwcGraph SwcGraph::Read(const std::filesystem::path& path)
 {
 	if (iga::IsRadiusAnnotatedObjPath(path)) {
-		const auto input = iga::ReadRadiusAnnotatedObj(path);
+		const auto input = iga::ReadRadiusAnnotatedObj(path, 0, true);
+		if (input.has_cycles) {
+			auto graph = OpenObjCycles(input);
+			graph.RebuildChildren();
+			graph.Validate();
+			return graph;
+		}
 		SwcGraph graph;
 		graph.nodes.resize(input.nodes.size());
 		for (std::size_t i = 0; i < input.nodes.size(); ++i) {
@@ -210,13 +395,13 @@ std::vector<iga::SkeletonOutputNode> SkeletonOutputNodes(const SwcGraph& graph)
 void SwcGraph::WriteNormalized(const std::filesystem::path& path) const
 {
 	Validate();
-	iga::WriteNormalizedSkeletonSwc(path, SkeletonOutputNodes(*this));
+	iga::WriteNormalizedSkeletonSwc(path, SkeletonOutputNodes(*this), true);
 }
 
 void SwcGraph::WriteVisualizationVtp(const std::filesystem::path& path) const
 {
 	Validate();
-	iga::WriteSkeletonVtp(path, SkeletonOutputNodes(*this));
+	iga::WriteSkeletonVtp(path, SkeletonOutputNodes(*this), true);
 }
 
 void SwcGraph::RebuildChildren()
@@ -229,20 +414,21 @@ void SwcGraph::RebuildChildren()
 
 int SwcGraph::root() const
 {
-	int result = -1;
-	for (std::size_t i=0; i<nodes.size(); ++i) {
-		if (nodes[i].parent < 0) {
-			if (result >= 0) throw std::runtime_error("SWC graph has multiple roots");
-			result = static_cast<int>(i);
-		}
-	}
-	if (result < 0) throw std::runtime_error("SWC graph has no root");
+	return roots().front();
+}
+
+std::vector<int> SwcGraph::roots() const
+{
+	std::vector<int> result;
+	for (std::size_t i=0; i<nodes.size(); ++i)
+		if (nodes[i].parent < 0) result.push_back(static_cast<int>(i));
+	if (result.empty()) throw std::runtime_error("SWC graph has no root");
 	return result;
 }
 
 void SwcGraph::Validate() const
 {
-	const int root_index = root();
+	const auto root_indices = roots();
 	std::vector<int> state(nodes.size(), 0);
 	std::function<void(int)> visit = [&](int i) {
 		if (state[i] == 1) throw std::runtime_error("SWC graph contains a cycle");
@@ -262,9 +448,30 @@ void SwcGraph::Validate() const
 		for (int child : nodes[i].children) visit(child);
 		state[i] = 2;
 	};
-	visit(root_index);
+	for (int root_index : root_indices) visit(root_index);
 	if (std::find(state.begin(), state.end(), 0) != state.end())
 		throw std::runtime_error("SWC graph contains nodes disconnected from the root");
+	if (root_indices.size() == 1) return;
+	// Several trees are accepted only when loop seams join them into one network.
+	std::vector<int> tree(nodes.size(), -1);
+	for (std::size_t r=0; r<root_indices.size(); ++r) {
+		std::vector<int> pending{root_indices[r]};
+		while (!pending.empty()) {
+			const int node = pending.back();
+			pending.pop_back();
+			tree[node] = static_cast<int>(r);
+			for (int child : nodes[node].children) pending.push_back(child);
+		}
+	}
+	std::vector<int> set(root_indices.size());
+	std::iota(set.begin(), set.end(), 0);
+	std::function<int(int)> find = [&](int r) { return set[r] == r ? r : set[r] = find(set[r]); };
+	const auto partner = SeamPartners();
+	for (std::size_t i=0; i<nodes.size(); ++i)
+		if (partner[i] >= 0) set[find(tree[i])] = find(tree[partner[i]]);
+	for (std::size_t r=1; r<root_indices.size(); ++r)
+		if (find(static_cast<int>(r)) != find(0))
+			throw std::runtime_error("SWC graph has multiple roots that are not joined by loop seams");
 }
 
 std::vector<std::vector<int>> SwcGraph::Sections() const
@@ -282,9 +489,30 @@ std::vector<std::vector<int>> SwcGraph::Sections() const
 			if (!nodes[current].children.empty()) visit(current);
 		}
 	};
-	visit(root());
+	for (int root_index : roots()) visit(root_index);
 	if (result.empty()) throw std::runtime_error("SWC graph contains no section");
 	return result;
+}
+
+std::vector<int> SwcGraph::SeamPartners() const
+{
+	std::vector<int> partner(nodes.size(), -1);
+	std::vector<int> terminals;
+	for (std::size_t i=0; i<nodes.size(); ++i)
+		if (!is_root(static_cast<int>(i)) && is_terminal(static_cast<int>(i)))
+			terminals.push_back(static_cast<int>(i));
+	for (std::size_t a=0; a<terminals.size(); ++a) for (std::size_t b=a+1; b<terminals.size(); ++b) {
+		const auto& first = nodes[terminals[a]];
+		const auto& second = nodes[terminals[b]];
+		// SWC files store eight decimals, so both halves of a seam read back
+		// within that quantization of each other.
+		if (Norm(first.position-second.position) > 1.0e-6*std::max(first.diameter, second.diameter)) continue;
+		if (partner[terminals[a]] >= 0 || partner[terminals[b]] >= 0)
+			throw std::runtime_error("more than two centerline terminals share a position");
+		partner[terminals[a]] = terminals[b];
+		partner[terminals[b]] = terminals[a];
+	}
+	return partner;
 }
 
 namespace {
@@ -522,7 +750,7 @@ SwcGraph SmoothSkeleton(const SwcGraph& input, const MeshParameters& parameters)
 	const bool no_bifurcations = branches.empty();
 	BranchSamplingOptions sampling;
 	sampling.target_spacing = parameters.segment_length;
-	sampling.synthetic_port_extensions=parameters.synthetic_port_extensions;
+	const auto seam_partner=work.SeamPartners();
 	sampling.max_spacing_over_diameter = parameters.max_spacing_over_diameter;
 	sampling.max_turn_degrees = parameters.max_turn_degrees;
 	sampling.max_diameter_change_fraction = parameters.max_diameter_change_fraction;
@@ -540,13 +768,16 @@ SwcGraph SmoothSkeleton(const SwcGraph& input, const MeshParameters& parameters)
 		if (no_bifurcations) mode = 4;
 		else if (work.is_branch(section.front()) && work.is_branch(section.back())) mode = 1;
 		else if (work.is_terminal(section.back())) mode = 2;
-		else if (section.front() == work.root()) mode = 3;
+		else if (work.is_root(section.front())) mode = 3;
 		else throw std::runtime_error("cannot classify skeleton section");
 		BranchClearance clearance;
 		if(work.is_branch(section.front()))
 			clearance.start=junction_clearance.downstream.at(section[1]);
 		if(work.is_branch(section.back()))
 			clearance.end=junction_clearance.upstream.at(section.back());
+		// Ends of an opened loop are welded back together, not ports.
+		sampling.synthetic_port_extensions=parameters.synthetic_port_extensions
+			&& seam_partner[section.back()]<0;
 		const auto samples = SampleBranch(points, diameters, sampling, clearance, mode,
 			"section "+std::to_string(work.nodes[section.front()].id)
 			+"->"+std::to_string(work.nodes[section.back()].id));

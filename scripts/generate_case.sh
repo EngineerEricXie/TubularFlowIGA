@@ -8,12 +8,13 @@ output_argument=
 clean=false
 legacy_vtk=false
 allow_preflight_failure=false
+synthetic_port_extensions=false
 direct_output=false
 template_directory=$repo_dir/meshgeneration/template
 
 usage()
 {
-	printf 'usage: %s CASE_DIR [--output DIR] [--ranks N] [--template-dir DIR] [--clean] [--direct-output] [--legacy-vtk] [--allow-preflight-failure]\n' "$0" >&2
+	printf 'usage: %s CASE_DIR [--output DIR] [--ranks N] [--template-dir DIR] [--clean] [--direct-output] [--legacy-vtk] [--allow-preflight-failure] [--synthetic-port-extensions]\n' "$0" >&2
 }
 
 if [[ $# -lt 1 ]]; then
@@ -53,6 +54,10 @@ while (( $# > 0 )); do
 			;;
 		--allow-preflight-failure)
 			allow_preflight_failure=true
+			shift
+			;;
+		--synthetic-port-extensions)
+			synthetic_port_extensions=true
 			shift
 			;;
 		*)
@@ -166,6 +171,9 @@ pipeline_command=(
 )
 if [[ $allow_preflight_failure == true ]]; then
 	pipeline_command+=(--allow-preflight-failure)
+fi
+if [[ $synthetic_port_extensions == true ]]; then
+	pipeline_command+=(--synthetic-port-extensions)
 fi
 "${pipeline_command[@]}"
 for generated in skeleton_normalized.swc skeleton.vtp skeleton_smooth.swc \
